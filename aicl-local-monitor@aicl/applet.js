@@ -5,6 +5,7 @@ const Util = imports.misc.util;
 const Mainloop = imports.mainloop;
 const ModalDialog = imports.ui.modalDialog;
 const Clutter = imports.gi.Clutter;
+const Gio = imports.gi.Gio;
 const GLib = imports.gi.GLib;
 const St = imports.gi.St;
 
@@ -30,6 +31,21 @@ const SELECTION_FILE = `${GLib.get_user_cache_dir()}/aicl-local-up.last`;
 const PENDING_TIMEOUT_MS = 300000;
 const DIALOG_FADE_MS = 400; // 5.x close() fades over 100 ms; destroy after it
 const UPDATE_CHECK_SECONDS = 3600;
+// "Open with…" in the branch picker. Commands are tried in order (the applet's PATH is Cinnamon's,
+// which may lack the JetBrains Toolbox scripts dir), then a desktop entry whose id matches.
+// Always a new window: VS Code needs --new-window; JetBrains IDEs open a path given on the command line in a new one.
+const TOOLBOX = "~/.local/share/JetBrains/Toolbox/scripts";
+const EDITORS = [
+    { label: "VS Code", args: ["--new-window"], icon: "vscode", desktop: /^code(_code)?\.desktop$|vscode/i,
+        commands: ["code", "/usr/share/code/code", "/snap/bin/code"] },
+    { label: "WebStorm", args: [], icon: "webstorm", desktop: /webstorm/i,
+        commands: ["webstorm", "webstorm.sh", `${TOOLBOX}/webstorm`, "/snap/bin/webstorm"] },
+    { label: "PyCharm", args: [], icon: "pycharm", desktop: /pycharm/i,
+        commands: ["pycharm", "pycharm.sh", "pycharm-professional", "pycharm-community", `${TOOLBOX}/pycharm`,
+            `${TOOLBOX}/pycharm-community`, "/snap/bin/pycharm-professional", "/snap/bin/pycharm-community"] },
+];
+const TILE = "width: 132px; padding: 16px 8px 12px 8px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.08); background-color: rgba(255,255,255,0.05);";
+const TILE_HOVER = "width: 132px; padding: 16px 8px 12px 8px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.30); background-color: rgba(255,255,255,0.14);";
 
 function esc(text) {
     return GLib.markup_escape_text(String(text), -1);
@@ -82,6 +98,19 @@ function backupAge(ts) {
     const at = new Date(+ts.slice(0, 4), +ts.slice(4, 6) - 1, +ts.slice(6, 8), +ts.slice(9, 11), +ts.slice(11, 13));
     const when = ago(at.getTime() / 1000);
     return when === "today" ? ts.slice(9, 11) + ":" + ts.slice(11, 13) : when;
+}
+
+// -> { command, app } to open a folder with (app: its desktop entry, for the icon), or { app } alone
+// when only a desktop entry was found; null when the editor isn't installed
+function findEditor(editor, apps) {
+    const app = apps.find((a) => a.should_show() && editor.desktop.test(a.get_id() || "")) || null;
+    for (const command of editor.commands) {
+        const path = command.replace(/^~/, GLib.get_home_dir());
+        if (GLib.path_is_absolute(path) ? GLib.file_test(path, GLib.FileTest.IS_EXECUTABLE) : GLib.find_program_in_path(path)) {
+            return { command: path, app };
+        }
+    }
+    return app ? { app } : null;
 }
 
 // local-up.sh colours its terminal output; the branch picker shows it as plain text
@@ -209,6 +238,7 @@ class BranchPicker {
     _setButtons() {
         if (this._view) return;
         const buttons = [
+            { label: "Open with…", action: () => this._openWithMenu() },
             { label: "Fetch", action: () => this._fetch() },
             { label: "Pull", action: () => this._pull() },
             { label: "Reset to origin…", action: () => this._resetPreview() },
@@ -473,6 +503,57 @@ class BranchPicker {
             else this._setStatus(stderr || "push failed", RED);
             if (exitCode === 0) this._clientMenu();
         });
+    }
+
+    _openWithMenu() {
+        if (!this._repo) return;
+        const path = GLib.build_filenamev([GLib.path_get_dirname(this._applet._localupPath()), this._repo.dir]);
+        const apps = Gio.AppInfo.get_all();
+        const tiles = new St.BoxLayout({ style: "spacing: 14px; padding: 12px 0 6px 0;", x_align: Clutter.ActorAlign.CENTER, x_expand: true });
+        let first = null;
+        for (const editor of EDITORS) {
+            const found = findEditor(editor, apps);
+            const tile = this._editorTile(editor, found, path);
+            tiles.add_child(tile);
+            if (found && !first) first = tile;
+        }
+        const where = new St.Label({ text: path.replace(GLib.get_home_dir(), "~"), style: `color: ${GREY}; padding: 0 6px;` });
+        const hint = new St.Label({ text: "Opens in a new window", style: `color: ${GREY}; font-size: 0.9em;`, x_align: Clutter.ActorAlign.CENTER });
+        this._setStatus("", null);
+        this._showView("Open with", [where, tiles, hint], []);
+        if (first) first.grab_key_focus();
+    }
+
+    _editorTile(editor, found, path) {
+        const box = new St.BoxLayout({ vertical: true, style: "spacing: 8px;" });
+        const gicon = found && found.app && found.app.get_icon();
+        const icon = gicon
+            ? new St.Icon({ gicon, icon_size: 48 })
+            : new St.Icon({ icon_name: found ? editor.icon : "applications-development", icon_size: 48, icon_type: St.IconType.FULLCOLOR });
+        icon.set_x_align(Clutter.ActorAlign.CENTER);
+        const name = new St.Label({ text: editor.label, style: "font-weight: bold; font-size: 1.05em;", x_align: Clutter.ActorAlign.CENTER });
+        const note = new St.Label({ style: "font-size: 0.85em;", x_align: Clutter.ActorAlign.CENTER });
+        note.clutter_text.set_markup(found ? paint(found.command ? GLib.path_get_basename(found.command) : "desktop entry", GREY) : paint("not installed", RED));
+        for (const actor of [icon, name, note]) box.add_child(actor);
+        const tile = new St.Button({ child: box, style: TILE, reactive: !!found, can_focus: !!found, track_hover: true });
+        if (!found) tile.set_opacity(110);
+        const highlight = () => tile.set_style(tile.hover || tile.has_key_focus() ? TILE_HOVER : TILE);
+        tile.connect("notify::hover", highlight);
+        tile.connect("key-focus-in", highlight);
+        tile.connect("key-focus-out", highlight);
+        tile.connect("clicked", () => this._openIn(editor, found, path));
+        return tile;
+    }
+
+    _openIn(editor, found, path) {
+        try {
+            if (found.command) Util.spawn([found.command, ...editor.args, path]);
+            else found.app.launch([Gio.File.new_for_path(path)], null); // VS Code's entry opens folders in a new window too
+        } catch (e) {
+            this._setStatus(`could not start ${editor.label}: ${e.message}`, RED);
+            return;
+        }
+        this._close();
     }
 
     // After a switch, or a pull that moved HEAD: offer to restart what runs from this repo
